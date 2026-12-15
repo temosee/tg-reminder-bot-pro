@@ -515,7 +515,7 @@ async def _dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 until=target.get("until"),
             )
         else:
-            sched.add_once_job(context.bot, rid, target["chat_id"], target["message"], new_fire)
+            sched.add_once_job(context.bot, rid, target["chat_id"], target["message"], new_fire, query.from_user.id)
         dt = _local_dt(new_fire, query.from_user.id, tz_name)
         await query.edit_message_text(
             t('shifted' if recurring else 'moved',
@@ -561,7 +561,7 @@ async def _dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 type_="once",
                 next_fire=new_fire,
             )
-            sched.add_once_job(context.bot, new_id, info["chat_id"], info["message"], new_fire)
+            sched.add_once_job(context.bot, new_id, info["chat_id"], info["message"], new_fire, query.from_user.id)
             sched.PENDING_SNOOZE.pop(reminder_id, None)
             dt = _local_dt(new_fire, query.from_user.id, user_row["timezone"] if user_row else None)
             await query.edit_message_text(t('snoozed', msg=info['message'], time=_fmt_time(dt)))
@@ -893,7 +893,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE, _te
                 reply_lines.append(t('confirm_recurring', interval=interval_str, msg=parsed['message']) + until_str)
 
         elif parsed["type"] == "once":
-            sched.add_once_job(bot, reminder_id, update.effective_chat.id, parsed["message"], parsed["next_fire"])
+            sched.add_once_job(bot, reminder_id, update.effective_chat.id, parsed["message"], parsed["next_fire"], user.id)
             dt = _local_dt(parsed["next_fire"], user.id, user_tz)
             reply_lines.append(t('confirm_once', time=_fmt_datetime(dt), msg=parsed['message']))
 

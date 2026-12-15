@@ -9,7 +9,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 from telegram import InlineKeyboardMarkup, InlineKeyboardButton
-from telegram.error import Forbidden
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter
 
 import db
 from translations import t
@@ -31,7 +31,8 @@ def _job_id_once(reminder_id: int) -> str:
 def _job_id_recurring(reminder_id: int) -> str:
     return f"recurring_{reminder_id}"
 
-async def _send_once(bot, chat_id: int, message: str, reminder_id: int, user_id: int = None):
+async def _send_once(bot, chat_id: int, message: str, reminder_id: int, user_id: int = None,
+                     retry: int = 0):
     keyboard = InlineKeyboardMarkup([
         [
             InlineKeyboardButton(t('snooze_15m'), callback_data=f"snooze_{reminder_id}_15"),
@@ -47,15 +48,33 @@ async def _send_once(bot, chat_id: int, message: str, reminder_id: int, user_id:
         ],
         [InlineKeyboardButton(t('btn_done'), callback_data=f"dismiss_{reminder_id}")],
     ])
-    PENDING_SNOOZE[reminder_id] = {"message": message, "chat_id": chat_id}
     try:
+        if retry and user_id is not None:
+            # Пользователь мог отменить или перенести задачу между попытками.
+            row = await asyncio.to_thread(db.get_reminder, reminder_id, user_id)
+            if not row or (row["next_fire"] or 0) > time.time():
+                return
         await bot.send_message(chat_id=chat_id, text=f"⏰ {message}", reply_markup=keyboard)
     except Forbidden:
         logger.info(f"Чат {chat_id} недоступен, напоминание {reminder_id} снято")
+    except BadRequest:
+        logger.error("Telegram отклонил напоминание %s, запись сохранена", reminder_id)
+        return
+    except (NetworkError, RetryAfter) as error:
+        # Заново планируем отправку, не задерживая остальные напоминания.
+        delay = error.retry_after + 1 if isinstance(error, RetryAfter) else (5, 20, 60, 300)[min(retry, 3)]
+        if not scheduler.get_job(_job_id_once(reminder_id)):
+            add_once_job(bot, reminder_id, chat_id, message, time.time() + delay, user_id, retry + 1)
+        logger.warning("Сбой доставки %s, повтор через %s с", reminder_id, delay)
+        return
     except Exception as e:
-        logger.error(f"Ошибка отправки разового напоминания {reminder_id}: {e}")
-    finally:
-        await _delete_sent(reminder_id)
+        logger.error("Ошибка отправки %s, запись сохранена: %s", reminder_id, type(e).__name__)
+        return
+    else:
+        PENDING_SNOOZE[reminder_id] = {"message": message, "chat_id": chat_id}
+        if len(PENDING_SNOOZE) > 512:
+            PENDING_SNOOZE.pop(next(iter(PENDING_SNOOZE)))
+    await _delete_sent(reminder_id)
 
 async def _delete_sent(reminder_id: int):
     # если запись не удалить, при следующем старте она уйдёт повторно
@@ -82,12 +101,12 @@ async def _send_recurring(bot, chat_id: int, message: str, reminder_id: int, int
         logger.error(f"Не удалось обновить next_fire у {reminder_id}: {e}")
 
 def add_once_job(bot, reminder_id: int, chat_id: int, message: str, next_fire: float,
-                 user_id: int = None):
+                 user_id: int = None, retry: int = 0):
     run_date = datetime.fromtimestamp(next_fire, tz=timezone.utc)
     scheduler.add_job(
         _send_once,
         trigger=DateTrigger(run_date=run_date),
-        args=[bot, chat_id, message, reminder_id, user_id],
+        args=[bot, chat_id, message, reminder_id, user_id, retry],
         id=_job_id_once(reminder_id),
         replace_existing=True,
     )
@@ -220,7 +239,7 @@ def restore_jobs(bot):
         rows = db.get_all_reminders()
     except Exception as e:
         logger.error(f"Не удалось прочитать напоминания при старте: {e}")
-        return
+        raise
     overdue_offset = 0
     # без кэша это запрос к базе на каждое напоминание, а не на человека
     tz_cache = {}

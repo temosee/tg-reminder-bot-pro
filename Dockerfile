@@ -10,5 +10,5 @@ WORKDIR /app
 COPY --from=build /install /usr/local
 COPY *.py ./
 USER 10001:10001
-RUN python test_parser.py && python test_db.py && python test_bot.py && python test_voice.py
+RUN python test_parser.py && python test_db.py && python test_bot.py && python test_voice.py && python test_delivery.py
 CMD ["python", "bot.py"]

@@ -108,6 +108,7 @@ python -X utf8 test_parser.py
 python -X utf8 test_db.py
 python -X utf8 test_bot.py
 python -X utf8 test_voice.py
+python -X utf8 test_delivery.py
 ```
 
 ## Деплой
