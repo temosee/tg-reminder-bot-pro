@@ -620,9 +620,10 @@ async def _get_or_register(user):
     return user_row
 
 
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE, _text: str = None):
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE, _text: str = None,
+                         _user_row=None):
     user = update.effective_user
-    user_row = await _get_or_register(user)
+    user_row = _user_row or await _get_or_register(user)
     kb = get_keyboard()
 
     if not user_row or user_row["is_banned"]:
@@ -931,14 +932,18 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if voice.duration and voice.duration > 120:
         await update.message.reply_text(t('voice_too_long'), reply_markup=get_keyboard())
         return
-    if not config.GROQ_API_KEY:
+    recognizer = context.bot_data.get("voice_recognizer")
+    if recognizer is None:
         await update.message.reply_text(t('voice_unavailable'), reply_markup=get_keyboard())
         return
 
     try:
         file = await context.bot.get_file(voice.file_id)
         audio_bytes = await file.download_as_bytearray()
-        transcript = await speech.transcribe(bytes(audio_bytes))
+        transcript = await recognizer.transcribe(bytes(audio_bytes), voice.duration)
+    except speech.VoiceLimit:
+        await update.message.reply_text(t('voice_limit'), reply_markup=get_keyboard())
+        return
     except Exception as e:
         logger.warning("Ошибка голосового ввода: %s", type(e).__name__)
         await update.message.reply_text(t('voice_unavailable'), reply_markup=get_keyboard())
@@ -954,7 +959,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(err, reply_markup=get_keyboard())
         return
 
-    await handle_message(update, context, _text=text)
+    await handle_message(update, context, _text=text, _user_row=user_row)
 
 def init_db_with_retry(attempts: int = 5, delay: int = 5):
     for attempt in range(1, attempts + 1):
@@ -995,6 +1000,8 @@ def main():
     app.add_error_handler(on_error)
 
     async def on_startup(app):
+        if config.GROQ_API_KEY:
+            app.bot_data["voice_recognizer"] = speech.Recognizer()
         sched.restore_jobs(app.bot)
         sched.add_maintenance_job()
         sched.scheduler.start()
@@ -1002,6 +1009,9 @@ def main():
 
     async def on_shutdown(app):
         sched.scheduler.shutdown()
+        recognizer = app.bot_data.pop("voice_recognizer", None)
+        if recognizer:
+            await recognizer.close()
 
     app.post_init = on_startup
     app.post_shutdown = on_shutdown

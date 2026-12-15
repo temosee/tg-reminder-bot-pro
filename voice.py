@@ -1,10 +1,12 @@
 """Голосовые команды. Аудио обрабатывается в памяти и не пишется в журнал."""
 import re
+import time
+from collections import deque
 
-from groq import AsyncGroq
+from groq import AsyncGroq, RateLimitError
 
 import config
-from parser import WORD_NUMBERS, _parse_number
+from parser import WORD_NUMBERS, WEEKDAYS_RU, _parse_number
 
 _PROMPT = (
     "Русская речь. Напоминания и заметки. Напомни мне, напоминай по будням, "
@@ -12,19 +14,63 @@ _PROMPT = (
 )
 
 
-async def transcribe(audio: bytes) -> str:
-    async with AsyncGroq(api_key=config.GROQ_API_KEY, timeout=20, max_retries=1) as client:
-        result = await client.audio.transcriptions.create(
-            file=("voice.ogg", audio, "audio/ogg"),
-            model="whisper-large-v3", language="ru", prompt=_PROMPT,
-            temperature=0, response_format="verbose_json",
-        )
+class VoiceLimit(Exception):
+    """Текстовые команды продолжают работать."""
+
+
+class Recognizer:
+    """Общий клиент и скользящие лимиты Groq Free на один процесс бота."""
+
+    def __init__(self):
+        self.client = AsyncGroq(api_key=config.GROQ_API_KEY, timeout=15, max_retries=0)
+        self._calls = deque()
+        self._blocked_until = 0.0
+
+    def _reserve(self, duration: int):
+        now = time.monotonic()
+        while self._calls and self._calls[0][0] <= now - 86400:
+            self._calls.popleft()
+        # Учитываем минимальную длительность запроса и округление Telegram.
+        seconds = max(10, duration + 1) if duration else 120
+        if (now < self._blocked_until or len(self._calls) >= 100
+                or sum(ts > now - 60 for ts, _ in self._calls) >= 10
+                or sum(n for ts, n in self._calls if ts > now - 3600) + seconds > 1800
+                or sum(n for _, n in self._calls) + seconds > 7200):
+            raise VoiceLimit
+        self._calls.append((now, seconds))
+
+    async def transcribe(self, audio: bytes, duration: int) -> str:
+        self._reserve(duration)
+        try:
+            result = await self.client.audio.transcriptions.create(
+                file=("voice.ogg", audio, "audio/ogg"),
+                model="whisper-large-v3", language="ru", prompt=_PROMPT,
+                temperature=0, response_format="verbose_json",
+            )
+        except RateLimitError as error:
+            # У организации могут быть другие приложения с тем же лимитом.
+            try:
+                wait = float(error.response.headers.get("retry-after", "60"))
+            except ValueError:
+                wait = 60
+            self._blocked_until = time.monotonic() + max(1, wait)
+            raise VoiceLimit from error
+        return _speech_text(result)
+
+    async def close(self):
+        await self.client.close()
+
+
+def _speech_text(result):
     # В паузах Whisper иногда повторяет подсказку или придумывает целую фразу.
     segments = getattr(result, "segments", None) or []
     if segments and all(s.get("no_speech_prob", 0) > 0.6 and
                         s.get("avg_logprob", 0) < -1.0 for s in segments):
         return ""
     text = (result.text or "").strip()
+    # Типичные ложные расшифровки тишины. Не меняем текст внутри настоящей команды.
+    if text.casefold().strip(" .!?…") in {"продолжение следует", "спасибо за просмотр"}:
+        return ""
     if text == _PROMPT or not re.search(r"\w", text):
         return ""
     return text
@@ -37,6 +83,7 @@ _NUMBER = rf"(?:(?:{_TENS})(?: (?:{_ONES}))?|{_TEENS}|{_ONES}|\d{{1,2}})"
 _HOUR = rf"(?:двадцать(?: (?:один|два|три))?|{_TEENS}|{_ONES}|час|\d{{1,2}})"
 _PERIOD = r"утра|утром|вечера|вечером|дня|днём|днем|ночи|ночью"
 _PRE_PERIOD = r"(?:(?P<before>утром|вечером|днём|днем|ночью)[, ]+)?"
+_WEEKDAY = "|".join(WEEKDAYS_RU)
 _ORDINALS = (
     "первого", "второго", "третьего", "четвёртого", "пятого", "шестого",
     "седьмого", "восьмого", "девятого", "десятого", "одиннадцатого", "двенадцатого",
@@ -56,7 +103,7 @@ _DURATION = re.compile(
 )
 _TO_HOUR = re.compile(
     rf"\b{_PRE_PERIOD}(?:в )?без (пяти|десяти|пятнадцати|двадцати|четверти|\d{{1,2}})"
-    rf"(?: минут)? ({_HOUR})\b(?: ({_PERIOD}))?", re.I,
+    rf"(?: минут)?(?: (?:[ви] )?|[.:])({_HOUR})\b(?: ({_PERIOD}))?", re.I,
 )
 
 
@@ -116,19 +163,25 @@ def prepare_command(transcript: str) -> str:
     text = re.sub(r"^запомни[, :] +(?:что )?", "Запомни: ", text, flags=re.I)
     if re.match(r"^(?:запомни|забудь|удали|отмени|покажи|убери|сотри)\b", text, re.I):
         return text
-    text = re.sub(r"^(?:можешь |пожалуйста,? )?(?:поставь|добавь|создай|установи) "
-                  r"(?:мне )?напомина(?:ние|лку)\b", "Напомни", text, flags=re.I)
+    text = re.sub(r"^(?:можешь |пожалуйста,? )?(?:поставь|добавь|создай|установи)[, ]+"
+                  r"(?:мне[, ]+)?(?:пожалуйста[, ]+)?напомина(?:ние|лку)\b", "Напомни", text, flags=re.I)
     text = re.sub(r"\bнапомни(?:ть)?[, ]+(?:мне[, ]+)?(?:пожалуйста[, ]+)?(?:что )?",
                   "Напомни ", text, flags=re.I)
-    text = re.sub(r"\bчерез час с половиной\b", "через 90 минут", text, flags=re.I)
+    text = re.sub(r"\bчасов в (?=\d|[а-яё])", "в ", text, flags=re.I)
+    text = re.sub(rf"\b(утром|вечером|ночью|днём|днем|завтра|послезавтра|сегодня|{_WEEKDAY}), "
+                  r"(?=(?:на |в |без |утром|вечером))", r"\1 ", text, flags=re.I)
     text = re.sub(r"\b(завтра|послезавтра|сегодня|напомни)[, ]+(?=\d{1,2}:\d{2}\b)",
                   r"\1 в ", text, flags=re.I)
     text = _DURATION.sub(_duration, text)
     text = _TO_HOUR.sub(_to_hour, text)
     text = _HALF.sub(_half, text)
     text = _CLOCK.sub(_clock, text)
+    # Оговорка с явным исправлением «в семь, нет, в восемь вечера».
+    text = re.sub(r"\bв \d{2}:\d{2}[ ,.…—-]+(?:нет|точнее|ой|вернее)[ ,.…—-]+(?=в \d{2}:\d{2})",
+                  "", text, flags=re.I)
+    text = re.sub(r"\b(в \d{2}:\d{2}), ", r"\1 ", text, flags=re.I)
     # Диктовка без слова «напомни», например «завтра в девять забрать заказ».
-    if (re.match(r"^(?:завтра|сегодня|послезавтра|через|в(?= \d)|утром|вечером)\b", text, re.I)
+    if (re.match(rf"^(?:завтра|сегодня|послезавтра|через|в(?= \d)|в (?:{_WEEKDAY})|утром|вечером)\b", text, re.I)
             and not re.search(r"\b(?:напомни|напоминай|напомнить|дай знать)\b", text, re.I)):
         text = "Напомни " + text
     return text

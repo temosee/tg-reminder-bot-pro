@@ -235,6 +235,9 @@ def _normalize(text: str) -> str:
         (r"\bтри\s+с\s+половиной\b", "3.5"),
         (r"\bчетыре\s+с\s+половиной\b", "4.5"),
         (r"\bпять\s+с\s+половиной\b", "5.5"),
+        # Дробная длительность не должна попасть в разбор дат как «2 мая».
+        (r"\b(через|каждые|раз в)\s+час\s+с\s+четвертью\b", r"\1 75 минут"),
+        (r"\b(через|каждые|раз в)\s+час\s+с\s+половиной\b", r"\1 90 минут"),
         (r"\bбудильник\b", "напоминание"),      # будильник → напоминание (trigger + normalize)
         (r"\bна\s+(\d{1,2}:\d{2})\b", r"в \1"),                              # на 23:00 → в 23:00
         (r"\bна\s+(\d{1,2})\s+(час)", r"в \1 \2"),                          # на 7 часов → в 7 часов
@@ -247,6 +250,10 @@ def _normalize(text: str) -> str:
     ]
     for pat, repl in subs:
         text = re.sub(pat, repl, text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"\b(через|каждые|раз в)\s+(\d{1,3}\.\d{1,2})\s+(?:час(?:а|ов)?|ч)\b",
+        lambda m: f"{m[1]} {round(float(m[2]) * 3600)} секунд", text, flags=re.I,
+    )
     return text
 
 def _next_weekday(target_wd: int, tz: zoneinfo.ZoneInfo = None) -> datetime:

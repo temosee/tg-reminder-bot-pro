@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
+import httpx
+
 os.environ.setdefault("BOT_TOKEN", "dummy")
 os.environ.setdefault("DATABASE_URL", "postgresql://dummy")
 
@@ -38,6 +40,10 @@ class RussianSpeech(unittest.TestCase):
             ("в двадцать один ноль ноль", "21:00"),
             ("в девять ноль пять", "09:05"),
             ("18:15", "18:15"),
+            ("вечером, часов в 7,", "19:00"),
+            ("в 7, нет, в 8 вечера", "20:00"),
+            ("без 15 и 08 вечера", "19:45"),
+            ("без 15.08 вечера", "19:45"),
         ]:
             with self.subTest(when=when):
                 tomorrow = (datetime.now(ZoneInfo(TZ)) + timedelta(days=1)).date()
@@ -53,6 +59,8 @@ class RussianSpeech(unittest.TestCase):
             ("час двадцать минут", 80), ("два часа и пятнадцать минут", 135),
             ("полтора часа", 90), ("одиннадцать минут", 11), ("час с половиной", 90),
             ("двадцать пять минут", 25), ("полчаса", 30),
+            ("час с четвертью", 75), ("два с половиной часа", 150),
+            ("2,5 часа", 150), ("1.5 часа", 90),
         ]:
             with self.subTest(when=when):
                 r = self.parse(f"Через {when} выключить плиту.")
@@ -64,6 +72,16 @@ class RussianSpeech(unittest.TestCase):
         r = self.parse("Напоминай по будням в половине девятого утра проверить почту.")
         self.assertEqual((r["days_of_week"], r["at_time"], r["message"]),
                          ("mon-fri", "08:30", "проверить почту"))
+
+    def test_weekday_dictation(self):
+        r = self.parse("В пятницу в 06 вечера отправить курсовую.")
+        dt = datetime.fromtimestamp(r["next_fire"], ZoneInfo(TZ))
+        self.assertEqual((dt.weekday(), dt.hour, r["message"]), (4, 18, "отправить курсовую"))
+
+    def test_pause(self):
+        r = self.parse("Поставь мне, пожалуйста, напоминание на завтра, на полдевятого утра, взять документы.")
+        dt = datetime.fromtimestamp(r["next_fire"], ZoneInfo(TZ))
+        self.assertEqual((dt.hour, dt.minute, r["message"]), (8, 30, "взять документы"))
 
     def test_note(self):
         self.assertEqual(voice.prepare_command("Запомни, что встреча в восемь утра."),
@@ -87,7 +105,7 @@ class VoiceFlow(unittest.IsolatedAsyncioTestCase):
             effective_user=SimpleNamespace(id=1), effective_chat=SimpleNamespace(id=3),
             message=SimpleNamespace(voice=SimpleNamespace(file_id="voice", duration=6),
                                     reply_text=AsyncMock()))
-        self.ctx = SimpleNamespace(bot=AsyncMock(), user_data={})
+        self.ctx = SimpleNamespace(bot=AsyncMock(), user_data={}, bot_data={})
         self.ctx.bot.get_file.return_value.download_as_bytearray.return_value = bytearray(b"test")
         self.start(patch.object(bot.config, "GROQ_API_KEY", "dummy"))
         self.start(patch.object(bot.db, "get_user", return_value={"timezone": TZ, "is_banned": False}))
@@ -98,7 +116,10 @@ class VoiceFlow(unittest.IsolatedAsyncioTestCase):
         self.job = self.start(patch.object(bot.sched, "add_once_job"))
         sdk = self.start(patch.object(voice, "AsyncGroq"))
         self.api = AsyncMock()
-        sdk.return_value.__aenter__.return_value.audio.transcriptions.create = self.api
+        sdk.return_value.audio.transcriptions.create = self.api
+        self.recognizer = voice.Recognizer()
+        self.ctx.bot_data["voice_recognizer"] = self.recognizer
+        sdk.assert_called_once_with(api_key="dummy", timeout=15, max_retries=0)
 
     def start(self, p):
         self.addCleanup(p.stop)
@@ -110,6 +131,7 @@ class VoiceFlow(unittest.IsolatedAsyncioTestCase):
         await bot.handle_voice(self.update, self.ctx)
         request = self.api.await_args.kwargs
         self.assertEqual(request["language"], "ru")
+        self.assertEqual(request["model"], "whisper-large-v3")
         self.assertEqual(request["file"][1], b"test")
         self.assertTrue(request["prompt"])
         self.assertEqual(self.add.call_args.args[2], "отправить список")
@@ -126,6 +148,14 @@ class VoiceFlow(unittest.IsolatedAsyncioTestCase):
         self.add.assert_not_called()
         self.assertIn("Не расслышал", self.update.message.reply_text.await_args.args[0])
 
+    async def test_silence_caption(self):
+        self.api.return_value = SimpleNamespace(text="Продолжение следует...")
+        await bot.handle_voice(self.update, self.ctx)
+        self.add.assert_not_called()
+        self.assertIn("Не расслышал", self.update.message.reply_text.await_args.args[0])
+        real = SimpleNamespace(text="Запомни, что продолжение следует.")
+        self.assertEqual(voice._speech_text(real), real.text)
+
     async def test_download_error(self):
         self.ctx.bot.get_file.side_effect = TimeoutError()
         await bot.handle_voice(self.update, self.ctx)
@@ -134,10 +164,37 @@ class VoiceFlow(unittest.IsolatedAsyncioTestCase):
         self.update.message.reply_text.assert_awaited_once()
 
     async def test_no_key(self):
-        with patch.object(bot.config, "GROQ_API_KEY", ""):
-            await bot.handle_voice(self.update, self.ctx)
+        self.ctx.bot_data.clear()
+        await bot.handle_voice(self.update, self.ctx)
         self.ctx.bot.get_file.assert_not_awaited()
         self.update.message.reply_text.assert_awaited_once()
+
+    async def test_provider_limit(self):
+        response = httpx.Response(429, request=httpx.Request("POST", "https://example.org"),
+                                  headers={"retry-after": "45"})
+        self.api.side_effect = voice.RateLimitError("quota", response=response, body=None)
+        for _ in range(2):
+            await bot.handle_voice(self.update, self.ctx)
+        self.api.assert_awaited_once()
+        self.add.assert_not_called()
+        self.assertIn("лимит", self.update.message.reply_text.await_args.args[0])
+
+    async def test_local_limits(self):
+        for count, duration, spacing, reset in [
+            (10, 5, 1, 60), (100, 5, 65, 86400),
+            (15, 119, 70, 3600), (60, 119, 500, 86400),
+        ]:
+            with self.subTest(count=count):
+                with patch.object(voice, "time") as clock:
+                    self.recognizer._calls.clear()
+                    for i in range(count):
+                        clock.monotonic.return_value = i * spacing
+                        self.recognizer._reserve(duration)
+                    clock.monotonic.return_value = count * spacing
+                    with self.assertRaises(voice.VoiceLimit):
+                        self.recognizer._reserve(duration)
+                    clock.monotonic.return_value = reset
+                    self.recognizer._reserve(duration)
 
     async def test_too_long(self):
         self.update.message.voice.duration = 121
