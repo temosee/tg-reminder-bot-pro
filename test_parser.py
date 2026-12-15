@@ -2,7 +2,10 @@
 Тесты парсера. Запускать после каждого значимого изменения:
     python -X utf8 test_parser.py
 """
+import os
 import time
+os.environ.setdefault("BOT_TOKEN", "dummy")
+os.environ.setdefault("DATABASE_URL", "postgresql://dummy")
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import parser as p

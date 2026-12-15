@@ -3,7 +3,7 @@ import threading
 import time
 from geopy.geocoders import Nominatim
 from geopy.exc import GeocoderTimedOut
-from timezonefinder import TimezoneFinder
+from functools import lru_cache
 
 # city aliases
 _ALIASES = {
@@ -161,6 +161,13 @@ _ALIASES = {
     "cape town": "Cape Town",
 }
 
+_LOCAL_ZONES = {
+    "владивосток": ("Asia/Vladivostok", "Владивосток"),
+    "хабаровск": ("Asia/Vladivostok", "Хабаровск"),
+    "москва": ("Europe/Moscow", "Москва"),
+    "санкт-петербург": ("Europe/Moscow", "Санкт-Петербург"),
+}
+
 _geolocator = Nominatim(user_agent="tg-reminder-bot/1.0")
 _geo_lock = threading.Lock()
 _last_call = [0.0]
@@ -173,7 +180,11 @@ def _throttle():
             time.sleep(wait)
         _last_call[0] = time.monotonic()
 
-_tf = TimezoneFinder()
+@lru_cache(maxsize=1)
+def _timezone_finder():
+    # Не загружаем NumPy и геоданные при каждом запуске бота.
+    from timezonefinder import TimezoneFinder
+    return TimezoneFinder()
 
 _CYRILLIC = re.compile(r'[а-яёА-ЯЁ]')
 _HAS_LETTER = re.compile(r'[^\W\d_]', re.UNICODE)
@@ -191,6 +202,9 @@ def city_to_timezone(city_input: str) -> tuple[str | None, str | None]:
     # apply aliases
     alias_target = _ALIASES.get(city_lower)
     city_normalized = alias_target if alias_target else city
+    known = _LOCAL_ZONES.get(city_normalized.lower())
+    if known:
+        return known
 
     # detect lang for display
     lang = "ru" if _CYRILLIC.search(city_normalized) else "en"
@@ -207,7 +221,7 @@ def city_to_timezone(city_input: str) -> tuple[str | None, str | None]:
     if not location:
         return None, None
 
-    tz = _tf.timezone_at(lat=location.latitude, lng=location.longitude)
+    tz = _timezone_finder().timezone_at(lat=location.latitude, lng=location.longitude)
     if not tz:
         return None, None
 

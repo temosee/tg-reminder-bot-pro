@@ -23,7 +23,7 @@ import parser as reminder_parser
 import scheduler as sched
 import admin as admin_handlers
 import city_tz
-from groq import Groq
+import voice as speech
 from translations import t
 
 logging.basicConfig(
@@ -31,6 +31,8 @@ logging.basicConfig(
     level=logging.INFO
 )
 logger = logging.getLogger(__name__)
+# URL запросов к Telegram содержит токен бота.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # потоков ровно столько же, сколько соединений в пуле, иначе часть упрётся в пустой пул
 _executor = concurrent.futures.ThreadPoolExecutor(max_workers=config.DB_POOL_SIZE)
@@ -607,8 +609,7 @@ async def _dispatch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     else:
         await query.edit_message_text(t('already_deleted'))
 
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE, _text: str = None):
-    user = update.effective_user
+async def _get_or_register(user):
     user_row = await _run(db.get_user, user.id)
     if user_row is None:
         if await _run(_too_many_newcomers):
@@ -616,9 +617,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE, _te
             return
         await _run(db.register_user, user.id, user.username or "", user.first_name or "")
         user_row = await _run(db.get_user, user.id)
+    return user_row
+
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE, _text: str = None):
+    user = update.effective_user
+    user_row = await _get_or_register(user)
     kb = get_keyboard()
 
-    if user_row and user_row["is_banned"]:
+    if not user_row or user_row["is_banned"]:
         return
 
     # waiting for city
@@ -671,7 +678,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE, _te
         return
 
     # show notes
-    if any(kw in lower for kw in INTENT_NOTES_LIST):
+    creating = bool(re.search(r"\b(?:напомни|напоминай|напомнить|запомни)\b", lower))
+    if not creating and any(kw in lower for kw in INTENT_NOTES_LIST):
         await show_notes(update, user.id)
         return
 
@@ -709,7 +717,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE, _te
 
     # delete by index
     m_ord = INTENT_DELETE_ORDINAL.search(lower)
-    if m_ord:
+    if m_ord and not creating:
         ordinal_word = m_ord.group(3).lower()
         idx = ORDINAL_TO_INDEX.get(ordinal_word)
         reminders = db.get_reminders(user.id)
@@ -727,7 +735,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE, _te
         return
 
     # delete all
-    if any(kw in lower for kw in INTENT_DELETE_ALL):
+    if not creating and any(kw in lower for kw in INTENT_DELETE_ALL):
         reminders = db.get_reminders(user.id)
         if not reminders:
             await update.message.reply_text(t('none_to_delete'), reply_markup=kb)
@@ -744,13 +752,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE, _te
 
 
     # list reminders
-    if any(kw in lower for kw in INTENT_LIST):
+    if not creating and any(kw in lower for kw in INTENT_LIST):
         await show_reminders(update, user.id, user_row["timezone"] if user_row else None)
         return
 
     # delete by number
     m = INTENT_DELETE_N.search(lower)
-    if m:
+    if m and not creating:
         rid = int(next(g for g in m.groups()[2:] if g is not None))
         all_r = db.get_reminders(user.id)
         target = next((r for r in all_r if r["id"] == rid), None)
@@ -823,6 +831,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE, _te
     if not results:
         parsed = reminder_parser.parse(lines[0] if lines else text, user_tz=user_tz)
         error_msg = parsed["error"]
+        if _text is not None:
+            error_msg = f"Расслышал: «{text}»\n{error_msg}"
         await update.message.reply_text(error_msg, reply_markup=kb)
         return
 
@@ -907,11 +917,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE, _te
 
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    db.register_user(user.id, user.username or "", user.first_name or "")
-
-    user_row = db.get_user(user.id)
-
-    if user_row and user_row["is_banned"]:
+    user_row = await _get_or_register(user)
+    if not user_row or user_row["is_banned"]:
         return
 
     allowed, reason = middleware.check_message(user.id, user_row)
@@ -924,22 +931,20 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if voice.duration and voice.duration > 120:
         await update.message.reply_text(t('voice_too_long'), reply_markup=get_keyboard())
         return
-    file = await context.bot.get_file(voice.file_id)
-    audio_bytes = await file.download_as_bytearray()
-
-    try:
-        client = Groq(api_key=config.GROQ_API_KEY)
-        transcription = client.audio.transcriptions.create(
-            file=("voice.ogg", bytes(audio_bytes)),
-            model="whisper-large-v3",
-            language="ru",
-        )
-        text = transcription.text.strip()
-    except Exception as e:
-        logger.error(f"Groq transcription error: {e}")
-        await update.message.reply_text(t('voice_fail'), reply_markup=get_keyboard())
+    if not config.GROQ_API_KEY:
+        await update.message.reply_text(t('voice_unavailable'), reply_markup=get_keyboard())
         return
 
+    try:
+        file = await context.bot.get_file(voice.file_id)
+        audio_bytes = await file.download_as_bytearray()
+        transcript = await speech.transcribe(bytes(audio_bytes))
+    except Exception as e:
+        logger.warning("Ошибка голосового ввода: %s", type(e).__name__)
+        await update.message.reply_text(t('voice_unavailable'), reply_markup=get_keyboard())
+        return
+
+    text = speech.prepare_command(transcript)
     if not text:
         await update.message.reply_text(t('voice_fail'), reply_markup=get_keyboard())
         return
@@ -1002,7 +1007,8 @@ def main():
     app.post_shutdown = on_shutdown
 
     logger.info("Запускаю бота...")
-    app.run_polling(drop_pending_updates=True)
+    # Telegram отвечает сразу при новом сообщении. Пустых запросов станет меньше.
+    app.run_polling(timeout=45, drop_pending_updates=False)
 
 if __name__ == "__main__":
     main()

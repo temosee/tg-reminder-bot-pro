@@ -1,0 +1,155 @@
+"""Проверки без реальных ключей, записей голоса и доступа к Telegram."""
+import os
+import time
+import unittest
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+from zoneinfo import ZoneInfo
+
+os.environ.setdefault("BOT_TOKEN", "dummy")
+os.environ.setdefault("DATABASE_URL", "postgresql://dummy")
+
+import bot
+import parser
+import voice
+
+TZ = "Asia/Vladivostok"
+
+
+class RussianSpeech(unittest.TestCase):
+    def parse(self, transcript):
+        result = parser.parse(voice.prepare_command(transcript), TZ)
+        self.assertIsNone(result["error"], transcript)
+        return result
+
+    def test_tomorrow(self):
+        for when, clock in [
+            ("в полвосьмого вечера", "19:30"),
+            ("в пол восьмого утра", "07:30"),
+            ("в восемь тридцать утра", "08:30"),
+            ("вечером в семь", "19:00"),
+            ("вечером в половине девятого", "20:30"),
+            ("без четверти восемь вечера", "19:45"),
+            ("в половине первого ночи", "00:30"),
+            ("в 7:30 вечера", "19:30"),
+            ("в 8.05", "08:05"),
+            ("в пятнадцать сорок пять", "15:45"),
+            ("в двадцать один ноль ноль", "21:00"),
+            ("в девять ноль пять", "09:05"),
+            ("18:15", "18:15"),
+        ]:
+            with self.subTest(when=when):
+                tomorrow = (datetime.now(ZoneInfo(TZ)) + timedelta(days=1)).date()
+                r = self.parse(f"Напомни мне, пожалуйста, завтра {when} купить два билета.")
+                fire = datetime.fromtimestamp(r["next_fire"], ZoneInfo(TZ))
+                self.assertEqual(fire.date(), tomorrow)
+                self.assertEqual(fire.strftime("%H:%M"), clock)
+                self.assertEqual(r["message"], "купить два билета")
+                self.assertTrue(r["wall_clock"])
+
+    def test_relative(self):
+        for when, delay in [
+            ("час двадцать минут", 80), ("два часа и пятнадцать минут", 135),
+            ("полтора часа", 90), ("одиннадцать минут", 11), ("час с половиной", 90),
+            ("двадцать пять минут", 25), ("полчаса", 30),
+        ]:
+            with self.subTest(when=when):
+                r = self.parse(f"Через {when} выключить плиту.")
+                self.assertAlmostEqual(r["next_fire"] - time.time(), delay * 60, delta=3)
+                self.assertEqual(r["message"], "выключить плиту")
+                self.assertFalse(r["wall_clock"])
+
+    def test_weekdays(self):
+        r = self.parse("Напоминай по будням в половине девятого утра проверить почту.")
+        self.assertEqual((r["days_of_week"], r["at_time"], r["message"]),
+                         ("mon-fri", "08:30", "проверить почту"))
+
+    def test_note(self):
+        self.assertEqual(voice.prepare_command("Запомни, что встреча в восемь утра."),
+                         "Запомни: встреча в восемь утра")
+
+    def test_invalid_time(self):
+        for time_text in ("Завтра в 18:75", "По будням в 08:99", "По выходным в 27:15"):
+            r = parser.parse(voice.prepare_command(f"{time_text} забрать заказ"), TZ)
+            self.assertTrue(r["error"])
+
+    def test_city_without_network(self):
+        with patch.object(bot.city_tz._geolocator, "geocode") as request:
+            for city in ("Владивосток", "Владик.", "ВДК"):
+                self.assertEqual(bot.city_tz.city_to_timezone(city), (TZ, "Владивосток"))
+            request.assert_not_called()
+
+
+class VoiceFlow(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=1), effective_chat=SimpleNamespace(id=3),
+            message=SimpleNamespace(voice=SimpleNamespace(file_id="voice", duration=6),
+                                    reply_text=AsyncMock()))
+        self.ctx = SimpleNamespace(bot=AsyncMock(), user_data={})
+        self.ctx.bot.get_file.return_value.download_as_bytearray.return_value = bytearray(b"test")
+        self.start(patch.object(bot.config, "GROQ_API_KEY", "dummy"))
+        self.start(patch.object(bot.db, "get_user", return_value={"timezone": TZ, "is_banned": False}))
+        self.start(patch.object(bot.middleware, "check_message", return_value=(True, None)))
+        self.start(patch.object(bot.middleware, "check_new_reminder", return_value=(True, None)))
+        self.start(patch.object(bot.db, "increment_reminders_created"))
+        self.add = self.start(patch.object(bot.db, "add_reminder", return_value=42))
+        self.job = self.start(patch.object(bot.sched, "add_once_job"))
+        sdk = self.start(patch.object(voice, "AsyncGroq"))
+        self.api = AsyncMock()
+        sdk.return_value.__aenter__.return_value.audio.transcriptions.create = self.api
+
+    def start(self, p):
+        self.addCleanup(p.stop)
+        return p.start()
+
+    async def test_full_command(self):
+        self.api.return_value = SimpleNamespace(
+            text="Поставь напоминание на завтра на полвосьмого вечера отправить список.")
+        await bot.handle_voice(self.update, self.ctx)
+        request = self.api.await_args.kwargs
+        self.assertEqual(request["language"], "ru")
+        self.assertEqual(request["file"][1], b"test")
+        self.assertTrue(request["prompt"])
+        self.assertEqual(self.add.call_args.args[2], "отправить список")
+        self.job.assert_called_once()
+        reply = self.update.message.reply_text.await_args.args[0]
+        self.assertIn("19:30", reply)
+        self.assertIn("отправить список", reply)
+
+    async def test_silence(self):
+        self.api.return_value = SimpleNamespace(
+            text="Напомни через час проверить почту",
+            segments=[{"no_speech_prob": 0.9, "avg_logprob": -1.5}])
+        await bot.handle_voice(self.update, self.ctx)
+        self.add.assert_not_called()
+        self.assertIn("Не расслышал", self.update.message.reply_text.await_args.args[0])
+
+    async def test_download_error(self):
+        self.ctx.bot.get_file.side_effect = TimeoutError()
+        await bot.handle_voice(self.update, self.ctx)
+        self.api.assert_not_awaited()
+        self.add.assert_not_called()
+        self.update.message.reply_text.assert_awaited_once()
+
+    async def test_no_key(self):
+        with patch.object(bot.config, "GROQ_API_KEY", ""):
+            await bot.handle_voice(self.update, self.ctx)
+        self.ctx.bot.get_file.assert_not_awaited()
+        self.update.message.reply_text.assert_awaited_once()
+
+    async def test_too_long(self):
+        self.update.message.voice.duration = 121
+        await bot.handle_voice(self.update, self.ctx)
+        self.ctx.bot.get_file.assert_not_awaited()
+
+    async def test_failed_parse(self):
+        self.api.return_value = SimpleNamespace(text="Напомни забрать заказ.")
+        await bot.handle_voice(self.update, self.ctx)
+        self.add.assert_not_called()
+        self.assertIn("забрать заказ", self.update.message.reply_text.await_args.args[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

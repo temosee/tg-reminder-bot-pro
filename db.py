@@ -1,5 +1,6 @@
 import time
 import threading
+from weakref import WeakKeyDictionary
 import psycopg2
 import psycopg2.extras
 import psycopg2.pool
@@ -17,7 +18,8 @@ def _get_pool():
         with _pool_lock:
             if _pool is None:
                 _pool = psycopg2.pool.ThreadedConnectionPool(
-                    2, DB_POOL_SIZE, DATABASE_URL,
+                    1, DB_POOL_SIZE, DATABASE_URL,
+                    connect_timeout=10,
                     keepalives=1,
                     keepalives_idle=30,
                     keepalives_interval=10,
@@ -25,23 +27,24 @@ def _get_pool():
                 )
     return _pool
 
-_checked = {}
+# Python может переиспользовать id закрытого соединения для нового.
+_checked = WeakKeyDictionary()
 _CHECK_AFTER = 20
 
 def _alive(conn) -> bool:
     if conn.closed:
         return False
     # только что работали через это соединение — лишний рейс до сервера ни к чему
-    if time.time() - _checked.get(id(conn), 0) < _CHECK_AFTER:
+    if time.monotonic() - _checked.get(conn, float("-inf")) < _CHECK_AFTER:
         return True
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT 1")
         conn.rollback()
-        _checked[id(conn)] = time.time()
+        _checked[conn] = time.monotonic()
         return True
     except psycopg2.Error:
-        _checked.pop(id(conn), None)
+        _checked.pop(conn, None)
         return False
 
 @contextmanager
@@ -54,22 +57,23 @@ def get_conn():
         if _alive(candidate):
             conn = candidate
             break
-        _checked.pop(id(candidate), None)
+        _checked.pop(candidate, None)
         pool.putconn(candidate, close=True)
     if conn is None:
         conn = pool.getconn()
     try:
         yield conn
     finally:
+        discard = bool(conn.closed)
         try:
             if not conn.closed:
                 conn.rollback()
-                _checked[id(conn)] = time.time()
-            else:
-                _checked.pop(id(conn), None)
+                _checked[conn] = time.monotonic()
         except psycopg2.Error:
-            _checked.pop(id(conn), None)
-        pool.putconn(conn, close=bool(conn.closed))
+            discard = True
+        if discard:
+            _checked.pop(conn, None)
+        pool.putconn(conn, close=discard)
 
 def init_db():
     with get_conn() as conn:
