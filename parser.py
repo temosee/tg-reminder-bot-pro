@@ -211,6 +211,18 @@ def _parse_number(s: str) -> float | None:
 
 def _normalize(text: str) -> str:
     """Нормализует разговорные синонимы перед разбором."""
+    # Приводим часы к 24-часовому виду до выбора ветки (дата, будни, повтор).
+    def clock(match):
+        hour, minute, period = int(match[2]), int(match[3]), (match[4] or "").lower()
+        if hour <= 12 and period:
+            hour = hour % 12 + (12 if period.startswith(("веч", "дн")) else 0)
+        return f"{match[1]} {hour:02d}:{minute:02d}"
+
+    text = re.sub(
+        r"\b(в|на(?=\s+\d{1,2}:))\s+(\d{1,2})[:.](\d{2})\b"
+        r"(?:\s*(утра|утром|вечера|вечером|дня|днем|днём|ночи|ночью)\b)?",
+        clock, text, flags=re.I,
+    )
     subs = [
         (r"\bминуток\b", "минут"),
         (r"\bминутк[уи]\b", "минуту"),

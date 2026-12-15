@@ -1,4 +1,5 @@
 """Проверки без реальных ключей, записей голоса и доступа к Telegram."""
+import asyncio
 import os
 import time
 import unittest
@@ -110,8 +111,6 @@ class VoiceFlow(unittest.IsolatedAsyncioTestCase):
         self.start(patch.object(bot.config, "GROQ_API_KEY", "dummy"))
         self.start(patch.object(bot.db, "get_user", return_value={"timezone": TZ, "is_banned": False}))
         self.start(patch.object(bot.middleware, "check_message", return_value=(True, None)))
-        self.start(patch.object(bot.middleware, "check_new_reminder", return_value=(True, None)))
-        self.start(patch.object(bot.db, "increment_reminders_created"))
         self.add = self.start(patch.object(bot.db, "add_reminder", return_value=42))
         self.job = self.start(patch.object(bot.sched, "add_once_job"))
         sdk = self.start(patch.object(voice, "AsyncGroq"))
@@ -139,6 +138,41 @@ class VoiceFlow(unittest.IsolatedAsyncioTestCase):
         reply = self.update.message.reply_text.await_args.args[0]
         self.assertIn("19:30", reply)
         self.assertIn("отправить список", reply)
+
+    async def test_partial_text_and_evening(self):
+        self.update.message.text = "Напомни завтра в 7:30 вечера позвонить\nНапомни забрать заказ"
+        await bot.handle_message(self.update, self.ctx)
+        self.add.assert_called_once()
+        self.assertEqual(self.add.call_args.args[2], "позвонить")
+        reply = self.update.message.reply_text.await_args.args[0]
+        for expected in ("19:30", "Не создал", "забрать заказ", "Укажи время"):
+            self.assertIn(expected, reply)
+
+    async def test_limit_during_batch(self):
+        self.update.message.text = "Напомни через час позвонить\nНапомни через два часа забрать заказ"
+        self.add.side_effect = [42, bot.db.ReminderLimit("active")]
+        await bot.handle_message(self.update, self.ctx)
+        self.job.assert_called_once()
+        reply = self.update.message.reply_text.await_args.args[0]
+        self.assertIn("позвонить", reply)
+        self.assertIn("Не создал", reply)
+        self.assertIn("забрать заказ", reply)
+
+    async def test_text_during_voice(self):
+        started, resume = asyncio.Event(), asyncio.Event()
+        async def transcribe(**kwargs):
+            started.set()
+            await resume.wait()
+            return SimpleNamespace(text="Напомни через час купить молоко.")
+        self.api.side_effect = transcribe
+        task = asyncio.create_task(bot.handle_voice(self.update, self.ctx))
+        await asyncio.wait_for(started.wait(), 2)
+        self.update.message.text = "Напомни через пять минут проверить почту"
+        await asyncio.wait_for(bot.handle_message(self.update, self.ctx), 2)
+        self.assertEqual(self.add.call_args.args[2], "проверить почту")
+        resume.set()
+        await task
+        self.assertEqual(self.add.call_args.args[2], "купить молоко")
 
     async def test_silence(self):
         self.api.return_value = SimpleNamespace(

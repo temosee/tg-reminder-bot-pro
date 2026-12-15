@@ -86,17 +86,48 @@ async def _delete_sent(reminder_id: int):
             logger.error(f"Не удалось удалить напоминание {reminder_id}: {e}")
             await asyncio.sleep(2 * (attempt + 1))
 
-async def _send_recurring(bot, chat_id: int, message: str, reminder_id: int, interval_seconds: int):
+async def _send_recurring(bot, chat_id: int, message: str, reminder_id: int,
+                          interval_seconds: int | None, retry=0, expected_trigger=None, deadline=None):
+    job_id = _job_id_recurring(reminder_id)
+    job = scheduler.get_job(job_id)
+    if retry and (not job or job.trigger is not expected_trigger or time.time() >= deadline):
+        return  # Расписание удалено или изменилось после первой попытки.
+    next_run = getattr(job, "next_run_time", None)
+    trigger = job.trigger if job else None
     try:
         await bot.send_message(chat_id=chat_id, text=f"🔔 {message}")
     except Forbidden:
         # пользователь заблокировал бота — иначе задача будет биться в стену вечно
         await _drop_unreachable(reminder_id, chat_id)
         return
+    except BadRequest:
+        logger.error("Telegram отклонил повторяющееся напоминание %s", reminder_id)
+        return
+    except (NetworkError, RetryAfter) as error:
+        delay = error.retry_after + 1 if isinstance(error, RetryAfter) else (5, 20, 60, 300)[min(retry, 3)]
+        when = time.time() + delay
+        # Повтор не смещает основной интервал и не дублирует следующее уведомление.
+        current = scheduler.get_job(job_id)
+        end = getattr(trigger, "end_date", None)
+        if (current and current.trigger is trigger and next_run and current.next_run_time == next_run
+                and when < next_run.timestamp() and (end is None or when <= end.timestamp())):
+            scheduler.add_job(
+                _send_recurring, trigger=DateTrigger(run_date=datetime.fromtimestamp(when, timezone.utc)),
+                args=[bot, chat_id, message, reminder_id, interval_seconds, retry + 1, trigger,
+                      min(next_run.timestamp(), end.timestamp()) if end else next_run.timestamp()],
+                id=f"retry_{reminder_id}", replace_existing=True,
+            )
+            logger.warning("Сбой доставки %s, повтор через %s с", reminder_id, delay)
+        else:
+            logger.warning("Сбой доставки %s, время повтора вне расписания", reminder_id)
+        return
     except Exception as e:
-        logger.error(f"Ошибка отправки повторяющегося напоминания: {e}")
+        logger.error("Ошибка отправки %s: %s", reminder_id, type(e).__name__)
+        return
+    if not interval_seconds or not next_run or scheduler.get_job(job_id) is not job:
+        return
     try:
-        await asyncio.to_thread(db.update_next_fire, reminder_id, time.time() + interval_seconds)
+        await asyncio.to_thread(db.update_next_fire, reminder_id, next_run.timestamp())
     except Exception as e:
         logger.error(f"Не удалось обновить next_fire у {reminder_id}: {e}")
 
@@ -133,12 +164,7 @@ def _end_date(until: float):
 CRON_DAYS = {"mon-fri": "mon-fri", "sat,sun": "sat,sun"}
 
 async def _send_cron(bot, chat_id: int, message: str, reminder_id: int):
-    try:
-        await bot.send_message(chat_id=chat_id, text=f"🔔 {message}")
-    except Forbidden:
-        await _drop_unreachable(reminder_id, chat_id)
-    except Exception as e:
-        logger.error(f"Ошибка отправки напоминания по дням недели: {e}")
+    await _send_recurring(bot, chat_id, message, reminder_id, None)
 
 async def _drop_unreachable(reminder_id: int, chat_id: int):
     logger.info(f"Чат {chat_id} недоступен, снимаю напоминание {reminder_id}")
@@ -182,10 +208,11 @@ def add_maintenance_job():
 
 def remove_job(reminder_id: int, type_: str):
     job_id = _job_id_once(reminder_id) if type_ == "once" else _job_id_recurring(reminder_id)
-    try:
-        scheduler.remove_job(job_id)
-    except Exception:
-        pass
+    for target in ([job_id] if type_ == "once" else [job_id, f"retry_{reminder_id}"]):
+        try:
+            scheduler.remove_job(target)
+        except Exception:
+            pass
 
 def shift_wall_clock(next_fire: float, old_tz: str, new_tz: str) -> float:
     """Оставляет то же время на часах, но уже в новом поясе."""

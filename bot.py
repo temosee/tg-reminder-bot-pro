@@ -805,7 +805,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE, _te
 
     # parse reminder
     user_tz = user_row["timezone"] if user_row else None
-    # use EN format if message is in EN
+    ok, err = middleware.check_message_length(text)
+    if not ok:
+        await update.message.reply_text(err, reply_markup=kb)
+        return
     lines = [l.strip() for l in text.splitlines() if l.strip()]
 
     expanded = []
@@ -823,23 +826,23 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE, _te
             expanded.append(line)
     lines = expanded
 
-    results = []
+    results, skipped = [], []
     for line in lines:
         parsed = reminder_parser.parse(line, user_tz=user_tz)
-        if not parsed["error"]:
+        if parsed["error"]:
+            skipped.append((line, parsed["error"]))
+        else:
             results.append((line, parsed))
 
     if not results:
-        parsed = reminder_parser.parse(lines[0] if lines else text, user_tz=user_tz)
-        error_msg = parsed["error"]
+        error_msg = skipped[0][1] if skipped else "Напиши, что и когда напомнить."
+        if len(skipped) > 1:
+            error_msg = "Не создал напоминания:\n" + "\n".join(
+                f"• «{line}» — {reason.splitlines()[0]}" for line, reason in skipped
+            )
         if _text is not None:
             error_msg = f"Расслышал: «{text}»\n{error_msg}"
-        await update.message.reply_text(error_msg, reply_markup=kb)
-        return
-
-    ok, err = middleware.check_message_length(text)
-    if not ok:
-        await update.message.reply_text(err, reply_markup=kb)
+        await update.message.reply_text(error_msg[:2000], reply_markup=kb)
         return
 
     bot = context.bot
@@ -847,21 +850,20 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE, _te
     created_ids = []
     movable_ids = set()
 
-    for _, parsed in results:
-        ok, err = middleware.check_new_reminder(user.id)
-        if not ok:
-            # часть напоминаний уже создана — человек должен об этом узнать
-            tail = (chr(10).join(reply_lines) + " ✅" + chr(10) + chr(10)) if reply_lines else ""
-            await update.message.reply_text(tail + err, reply_markup=kb)
-            return
-
-        reminder_id = await _run(db.add_reminder,
-            user.id, update.effective_chat.id, parsed["message"],
-            parsed["type"], parsed.get("interval_seconds"), parsed.get("next_fire"),
-            parsed.get("days_of_week"), parsed.get("at_time"), parsed.get("until"),
-            bool(parsed.get("wall_clock")),
-        )
-        await _run(db.increment_reminders_created, user.id)
+    for index, (_, parsed) in enumerate(results):
+        try:
+            reminder_id = await _run(db.add_reminder,
+                user.id, update.effective_chat.id, parsed["message"],
+                parsed["type"], parsed.get("interval_seconds"), parsed.get("next_fire"),
+                parsed.get("days_of_week"), parsed.get("at_time"), parsed.get("until"),
+                bool(parsed.get("wall_clock")),
+                limits=(config.MAX_REMINDERS_PER_DAY, config.MAX_ACTIVE_REMINDERS),
+            )
+        except db.ReminderLimit as exc:
+            reason = (t('limit_active', n=config.MAX_ACTIVE_REMINDERS) if str(exc) == "active"
+                      else t('limit_daily', n=config.MAX_REMINDERS_PER_DAY))
+            skipped.extend((line, reason) for line, _ in results[index:])
+            break
         created_ids.append(reminder_id)
         if not parsed.get("days_of_week"):
             movable_ids.add(reminder_id)
@@ -913,21 +915,34 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE, _te
         row.append(InlineKeyboardButton(t('btn_delete_n', n="").strip() + suffix,
                                         callback_data=f"delx_{rid}"))
         rows.append(row)
-    await update.message.reply_text("\n".join(reply_lines) + " ✅" + tz_warning,
-                                    reply_markup=InlineKeyboardMarkup(rows))
+    reply = "\n".join(reply_lines) + " ✅" + tz_warning if reply_lines else ""
+    if skipped:
+        warning = "Не создал:\n" + "\n".join(
+            f"• «{line}» — {reason.splitlines()[0]}" for line, reason in skipped
+        )
+        reply = (reply + "\n\n" + warning).strip()
+    await update.message.reply_text(reply[:2000], reply_markup=InlineKeyboardMarkup(rows) if rows else kb)
+
+_voice_slots = asyncio.Semaphore(3)
 
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     user_row = await _get_or_register(user)
     if not user_row or user_row["is_banned"]:
         return
-
     allowed, reason = middleware.check_message(user.id, user_row)
     if not allowed:
         if reason == "flood":
             await update.message.reply_text(t('flood'), reply_markup=get_keyboard())
         return
 
+    # Сохраняем порядок голосовых одного человека. Текст не ждёт ответа Whisper.
+    lock = context.user_data.setdefault("_voice_lock", asyncio.Lock())
+    async with lock, _voice_slots:
+        await _process_voice(update, context)
+
+
+async def _process_voice(update, context):
     voice = update.message.voice
     if voice.duration and voice.duration > 120:
         await update.message.reply_text(t('voice_too_long'), reply_markup=get_keyboard())
@@ -959,7 +974,8 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(err, reply_markup=get_keyboard())
         return
 
-    await handle_message(update, context, _text=text, _user_row=user_row)
+    # Пока шло распознавание, пользователь мог успеть сменить часовой пояс.
+    await handle_message(update, context, _text=text)
 
 def init_db_with_retry(attempts: int = 5, delay: int = 5):
     for attempt in range(1, attempts + 1):
@@ -984,7 +1000,7 @@ def main():
     app.add_handler(CommandHandler("admin", admin_handlers.cmd_admin))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-    app.add_handler(MessageHandler(filters.VOICE, handle_voice))
+    app.add_handler(MessageHandler(filters.VOICE, handle_voice, block=False))
 
     async def on_error(update, context):
         logger.error("Ошибка обработки апдейта", exc_info=context.error)

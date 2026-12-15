@@ -199,11 +199,29 @@ def increment_reminders_created(user_id: int):
 
 # reminders
 
+class ReminderLimit(Exception):
+    """Код ограничения. Транзакция откатывается вместе с дневным счётчиком."""
+
+
 def add_reminder(user_id, chat_id, message, type_,
                  interval_seconds=None, next_fire=None,
-                 days_of_week=None, at_time=None, until=None, wall_clock=False):
+                 days_of_week=None, at_time=None, until=None, wall_clock=False,
+                 *, limits=None):
     with get_conn() as conn:
         with conn.cursor() as cur:
+            if limits is not None:
+                daily, active = limits
+                # UPSERT сериализует одновременные запросы одного пользователя.
+                if not _take_slot(cur, user_id, daily):
+                    raise ReminderLimit("daily")
+                cur.execute(
+                    """UPDATE users SET reminders_created = reminders_created + 1
+                       WHERE user_id = %s AND
+                         (SELECT COUNT(*) FROM reminders WHERE user_id = %s) < %s
+                       RETURNING user_id""", (user_id, user_id, active)
+                )
+                if cur.fetchone() is None:
+                    raise ReminderLimit("active")
             cur.execute(
                 """INSERT INTO reminders
                    (user_id, chat_id, message, type, interval_seconds, next_fire, created_at,
@@ -288,19 +306,24 @@ def update_next_fire(reminder_id, next_fire):
             )
         conn.commit()
 
+def _take_slot(cur, user_id, limit):
+    if limit <= 0:
+        return False
+    cur.execute(
+        """INSERT INTO usage_daily (user_id, day, reminders)
+           VALUES (%s, CURRENT_DATE, 1)
+           ON CONFLICT (user_id, day) DO UPDATE
+               SET reminders = usage_daily.reminders + 1
+             WHERE usage_daily.reminders < %s
+           RETURNING reminders""", (user_id, limit)
+    )
+    return cur.fetchone() is not None
+
+
 def take_daily_slot(user_id: int, limit: int) -> bool:
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                """INSERT INTO usage_daily (user_id, day, reminders)
-                   VALUES (%s, CURRENT_DATE, 1)
-                   ON CONFLICT (user_id, day) DO UPDATE
-                       SET reminders = usage_daily.reminders + 1
-                     WHERE usage_daily.reminders < %s
-                   RETURNING reminders""",
-                (user_id, limit)
-            )
-            taken = cur.fetchone() is not None
+            taken = _take_slot(cur, user_id, limit)
         conn.commit()
         return taken
 

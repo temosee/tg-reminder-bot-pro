@@ -2,6 +2,8 @@
 import os
 import time
 import unittest
+from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 os.environ.setdefault("BOT_TOKEN", "dummy")
@@ -57,6 +59,41 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.send_message.await_args.kwargs["chat_id"], 45)
         self.remove.assert_awaited_once_with(123)
         self.schedule.assert_not_called()
+
+    def make_schedule(self, seconds):
+        job = SimpleNamespace(trigger=SimpleNamespace(end_date=None),
+                              next_run_time=datetime.fromtimestamp(time.time()+seconds, timezone.utc))
+        jobs.scheduler.get_job.return_value = job
+        return job
+
+    async def test_repeat_keeps_original_time(self):
+        job = self.make_schedule(86400)
+        self.bot.send_message.side_effect = [NetworkError("offline"), None]
+        with patch.object(jobs.scheduler, "add_job") as add, patch.object(jobs.db, "update_next_fire") as save:
+            await jobs._send_recurring(self.bot, 45, "test", 123, 86400)
+            save.assert_not_called()
+            self.assertEqual(add.call_args.kwargs["id"], "retry_123")
+            await jobs._send_recurring(*add.call_args.kwargs["args"])
+            save.assert_called_once_with(123, job.next_run_time.timestamp())
+            self.assertEqual(self.bot.send_message.await_count, 2)
+
+    async def test_cron_retry_after_move(self):
+        self.make_schedule(3600)
+        self.bot.send_message.side_effect = RetryAfter(35)
+        with patch.object(jobs.scheduler, "add_job") as add:
+            start = time.time()
+            await jobs._send_cron(self.bot, 45, "test", 123)
+            self.assertGreaterEqual(add.call_args.kwargs["trigger"].run_date.timestamp(), start+35)
+            self.make_schedule(7200)
+            await jobs._send_recurring(*add.call_args.kwargs["args"])
+            self.bot.send_message.assert_awaited_once()
+
+    async def test_no_overlap(self):
+        self.make_schedule(20)
+        self.bot.send_message.side_effect = RetryAfter(35)
+        with patch.object(jobs.scheduler, "add_job") as add:
+            await jobs._send_recurring(self.bot, 45, "test", 123, 60)
+            add.assert_not_called()
 
 
 if __name__ == "__main__":

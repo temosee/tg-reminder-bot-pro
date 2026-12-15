@@ -214,6 +214,21 @@ def case_limit_survives_restart():
         return ["дневной счётчик всё ещё хранится в памяти процесса"]
     return []
 
+def case_limited_insert():
+    errors = []
+    for rows, expected in [([], "daily"), ([(1,)], "active"), ([(1,), (1,), (42,)], None)]:
+        live = FakeConn("live", rows=rows)
+        use_pool(FakePool([live]))
+        try:
+            rid = db.add_reminder(1, 1, "заказ", "once", next_fire=123, limits=(20, 50))
+            if expected or rid != 42 or live.commits != 1:
+                errors.append("неверный результат записи с лимитом")
+        except db.ReminderLimit as exc:
+            if str(exc) != expected or live.commits or live.rollbacks < 2:
+                errors.append("ошибка отката при превышении лимита")
+    return errors
+
+
 def case_reminder_stored_encrypted():
     plain = "сходить к врачу"
     live = FakeConn("live", rows=[(1,)])
@@ -286,6 +301,7 @@ cases = [
     ("дневной слот не выдаётся сверх лимита", case_daily_slot_exhausted),
     ("лимит активных напоминаний блокирует", case_daily_limit_blocks_user),
     ("дневной счётчик переехал из памяти в базу", case_limit_survives_restart),
+    ("лимиты и запись в одной транзакции", case_limited_insert),
     ("напоминание шифруется перед записью", case_reminder_stored_encrypted),
     ("заметка шифруется перед записью", case_note_stored_encrypted),
     ("старые открытые записи читаются", case_legacy_plaintext_still_readable),
