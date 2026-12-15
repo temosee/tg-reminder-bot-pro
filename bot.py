@@ -169,9 +169,11 @@ def _looks_like_reminder(text: str) -> bool:
     if not text:
         return False
     try:
-        parsed = reminder_parser.parse(text)
+        parsed = reminder_parser.parse(text, require_time=True)
     except Exception:
         return False
+    if parsed.get("missing_time"):
+        return True
     if parsed.get("error"):
         return False
     return bool(parsed.get("next_fire") or parsed.get("interval_seconds"))
@@ -828,7 +830,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE, _te
 
     results, skipped = [], []
     for line in lines:
-        parsed = reminder_parser.parse(line, user_tz=user_tz)
+        parsed = reminder_parser.parse(line, user_tz=user_tz, require_time=True)
+        if parsed.get("missing_time") and len(lines) == 1:
+            await update.message.reply_text(parsed["error"])
+            return
         if parsed["error"]:
             skipped.append((line, parsed["error"]))
         else:

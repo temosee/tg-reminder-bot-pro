@@ -211,6 +211,9 @@ def _parse_number(s: str) -> float | None:
 
 def _normalize(text: str) -> str:
     """Нормализует разговорные синонимы перед разбором."""
+    # «Завтра 15:00» — время указано и без предлога.
+    text = re.sub(r"\b(завтра|послезавтра|сегодня|напомни|напомни мне|"
+                  + _WEEKDAY_PAT + r"),?\s+(?=\d{1,2}:\d{2}\b)", r"\1 в ", text, flags=re.I)
     # Приводим часы к 24-часовому виду до выбора ветки (дата, будни, повтор).
     def clock(match):
         hour, minute, period = int(match[2]), int(match[3]), (match[4] or "").lower()
@@ -557,6 +560,11 @@ def _parse_once_delta(text: str, tz: zoneinfo.ZoneInfo = None) -> float | None:
         # нет времени — ставим 09:00
         return target_day.replace(hour=9, minute=0, second=0, microsecond=0).timestamp()
 
+    return _parse_duration(text, tz)
+
+
+def _parse_duration(text: str, tz: zoneinfo.ZoneInfo) -> float | None:
+    """Срок от текущего момента, без подстановки времени по одной дате."""
     if re.search(r"через\s+неделю\b", text):
         return time.time() + 604800
     if re.search(r"через\s+(?:день|сутки)\b", text):
@@ -843,7 +851,7 @@ def _extract_message(text: str) -> str:
 _RE_LATIN    = re.compile(r'[a-zA-Z]')
 _RE_CYRILLIC = re.compile(r'[а-яёА-ЯЁ]')
 
-def parse(text: str, user_tz: str | None = None) -> dict:
+def parse(text: str, user_tz: str | None = None, *, require_time: bool = False) -> dict:
     text_clean = text.strip()
     tz = _get_tz(user_tz)
 
@@ -861,6 +869,9 @@ def parse(text: str, user_tz: str | None = None) -> dict:
         "error": None,
     }
 
+    def missing_time():
+        return {**result, "missing_time": True, "error": "Укажите время напоминания"}
+
     bad_date = impossible_date(lower)
     if bad_date:
         result["error"] = bad_date
@@ -877,6 +888,8 @@ def parse(text: str, user_tz: str | None = None) -> dict:
         if clock and (int(clock[1]) > 23 or int(clock[2]) > 59):
             result["error"] = "Проверь время. Укажи часы от 0 до 23 и минуты от 0 до 59."
             return result
+        if require_time and not mentions_clock_time(lower, tz):
+            return missing_time()
         hh, mm = _time_for_weekday_set(lower, tz)
         msg = re.sub(WEEKDAY_SETS_RU[days], "", _normalize(text_clean), flags=re.IGNORECASE)
         msg = re.sub(_UNTIL_RU, "", msg, flags=re.IGNORECASE)
@@ -906,6 +919,11 @@ def parse(text: str, user_tz: str | None = None) -> dict:
             result["error"] = f"Некорректное время — минут от 0 до 59, у тебя {m_bad_m.group(1)}."
             return result
 
+        if require_time and re.search(
+            r"\b(?:ежедневно|каждый\s+день|(?:каждый|каждую|каждое)\s+(?:"
+            + _WEEKDAY_PAT + r")|по\s+(?:" + _WEEKDAY_PLURAL_PAT + r"))\b", lower
+        ) and not mentions_clock_time(lower, tz):
+            return missing_time()
         interval = _parse_interval(lower)
         if interval is None:
             result["error"] = "Укажи интервал: «каждый час», «каждые 30 минут», «каждые 2 дня»"
@@ -990,7 +1008,14 @@ def parse(text: str, user_tz: str | None = None) -> dict:
             lower_for_time = lower
             text_for_abs   = text_clean
 
-        next_fire = _parse_once_delta(lower_for_time, tz)
+        has_clock = mentions_clock_time(lower_for_time, tz)
+        if require_time and not has_clock:
+            # «Завтра» само по себе не означает «через 24 часа».
+            next_fire = _parse_duration(lower_for_time, tz)
+            if next_fire is None:
+                return missing_time()
+        else:
+            next_fire = _parse_once_delta(lower_for_time, tz)
 
         _named_day = bool(
             re.search(r'\bзавтра\b|\bпослезавтра\b|\bсегодня\b|\bследующ|\bчисл', lower_for_time) or
@@ -1034,7 +1059,7 @@ def parse(text: str, user_tz: str | None = None) -> dict:
         msg = _extract_message(re.sub(_NUMERIC_DATE_STRIP, "", msg))
         result["type"] = "once"
         result["next_fire"] = next_fire
-        result["wall_clock"] = mentions_clock_time(lower_for_time, tz)
+        result["wall_clock"] = has_clock
         result["message"] = msg or "напоминание"
         return result
 

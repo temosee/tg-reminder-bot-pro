@@ -145,7 +145,7 @@ class VoiceFlow(unittest.IsolatedAsyncioTestCase):
         self.add.assert_called_once()
         self.assertEqual(self.add.call_args.args[2], "позвонить")
         reply = self.update.message.reply_text.await_args.args[0]
-        for expected in ("19:30", "Не создал", "забрать заказ", "Укажи время"):
+        for expected in ("19:30", "Не создал", "забрать заказ", "Укажите время напоминания"):
             self.assertIn(expected, reply)
 
     async def test_limit_during_batch(self):
@@ -235,11 +235,50 @@ class VoiceFlow(unittest.IsolatedAsyncioTestCase):
         await bot.handle_voice(self.update, self.ctx)
         self.ctx.bot.get_file.assert_not_awaited()
 
-    async def test_failed_parse(self):
-        self.api.return_value = SimpleNamespace(text="Напомни забрать заказ.")
+    async def test_missing_voice_time(self):
+        for text in ("Напомни забрать заказ.",
+                     "Напомни завтра написать в договорной отдел, в, в часо, наверное.",
+                     "Завтра вынести мусор."):
+            with self.subTest(text=text):
+                self.update.message.reply_text.reset_mock()
+                self.api.return_value = SimpleNamespace(text=text)
+                await bot.handle_voice(self.update, self.ctx)
+                self.update.message.reply_text.assert_awaited_once_with("Укажите время напоминания")
+        self.add.assert_not_called()
+        self.job.assert_not_called()
+
+    async def test_missing_text_time(self):
+        for text in ("Напомни мне завтра вынести мусор", "Напомни забрать заказ",
+                     "Напомни в пятницу позвонить", "Напомни 15.09 сдать отчёт",
+                     "Напоминай по будням делать зарядку", "Напоминай каждый день гулять",
+                     "Напомни завтра о том, что в 10:00 встреча"):
+            with self.subTest(text=text):
+                self.update.message.reply_text.reset_mock()
+                self.update.message.text = text
+                await bot.handle_message(self.update, self.ctx)
+                self.update.message.reply_text.assert_awaited_once_with("Укажите время напоминания")
+        self.add.assert_not_called()
+        self.job.assert_not_called()
+
+    async def test_explicit_time_or_duration(self):
+        for text in ("Напомни завтра утром вынести мусор", "Напомни завтра 15:00 позвонить",
+                     "Напомни через полчаса забрать заказ", "Напомни через день проверить почту"):
+            with self.subTest(text=text):
+                self.add.reset_mock()
+                self.job.reset_mock()
+                self.update.message.text = text
+                await bot.handle_message(self.update, self.ctx)
+                self.add.assert_called_once()
+                self.job.assert_called_once()
+        for text in ("Напоминай каждые 2 часа пить воду", "Напоминай по будням утром гулять"):
+            parsed = parser.parse(text, TZ, require_time=True)
+            self.assertIsNone(parsed["error"])
+
+    async def test_invalid_time_is_not_missing(self):
+        self.api.return_value = SimpleNamespace(text="Напомни завтра в 25:00 позвонить.")
         await bot.handle_voice(self.update, self.ctx)
         self.add.assert_not_called()
-        self.assertIn("забрать заказ", self.update.message.reply_text.await_args.args[0])
+        self.assertIn("23", self.update.message.reply_text.await_args.args[0])
 
 
 if __name__ == "__main__":
